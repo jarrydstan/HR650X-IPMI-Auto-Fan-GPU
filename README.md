@@ -23,10 +23,29 @@ Edit `config/HR650X.yaml` with the BMC host and username. The account needs sens
 
 ### Native Linux
 
-Install uv and your distribution’s ipmitool package. On Debian or Ubuntu, run the following from the checkout. uv creates the project environment and installs the versions recorded in `uv.lock`. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+#### Install uv
+
+For a native deployment, install uv inside the Linux VM or host that runs the controller. The Docker image already includes uv. On Debian or Ubuntu, install the system packages first:
 
 ```bash
-sudo apt-get install ipmitool
+sudo apt-get install curl ca-certificates ipmitool
+```
+
+Run Astral’s installer as your regular user. Add its default binary directory to the current shell’s search path, then verify the installation:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+uv --version
+```
+
+The last command should print a version such as `uv 0.13.9`. Other Linux distributions can use the same installer after installing curl, CA certificates, and ipmitool with their package manager. [Astral’s installation guide](https://docs.astral.sh/uv/getting-started/installation/)
+
+#### Run the preview
+
+From the checkout, install the dependencies recorded in `uv.lock` and preview the fan decision:
+
+```bash
 uv sync --locked
 uv run --locked ipmi_manager.py --config config/HR650X.yaml --dry-run --once
 ```
