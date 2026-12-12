@@ -1,12 +1,16 @@
 ipmi:
-  host: <your IPMI IP>
+  host: bmc.example.internal  # Management address of the chassis containing the GPU
   username: ADMIN
-  password: xxx
+  # Set IPMI_PASSWORD in the process environment.
+
+gpus: all  # All visible NVIDIA GPUs, [0, 1] for required indices, or [] for CPU-only
+# cpu_sensors: ["CPU1 Temp", "CPU2 Temp"]  # Exact installed BMC sensors
+poll_seconds: 10
+timeout_seconds: 15
+cooldown_seconds: 30
 
 fan_speeds:
-  - temp_range: [0, 5] # when the system is off
-    speed: 2
-  - temp_range: [5, 40]
+  - temp_range: [0, 40]
     speed: 10
   - temp_range: [40, 45]
     speed: 14

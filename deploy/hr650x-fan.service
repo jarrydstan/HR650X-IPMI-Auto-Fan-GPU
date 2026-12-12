@@ -1,0 +1,17 @@
+[Unit]
+Description=HR650X chassis fan controller
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=hr650x-fan
+EnvironmentFile=/etc/hr650x-fan/environment
+ExecStart=/opt/hr650x-fan/.venv/bin/python /opt/hr650x-fan/ipmi_manager.py --config /etc/hr650x-fan/HR650X.yaml
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

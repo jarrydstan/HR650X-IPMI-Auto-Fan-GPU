@@ -1,0 +1,13 @@
+services:
+  fan:
+    build: .
+    image: hr650x-fan:local
+    command: ["--config", "/config/HR650X.yaml"]
+    restart: unless-stopped
+    environment:
+      IPMI_PASSWORD: ${IPMI_PASSWORD:?Set IPMI_PASSWORD}
+    volumes:
+      - ${FAN_CONFIG_DIR:-./config}:/config:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
