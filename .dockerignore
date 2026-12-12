@@ -1,5 +1,6 @@
 *
 !ipmi_manager.py
 !ipmi_temps.py
+!drive_temperatures.py
 !pyproject.toml
 !uv.lock

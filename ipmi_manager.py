@@ -1,4 +1,4 @@
-"""Control HR650X chassis fans from BMC CPU and local NVIDIA GPU readings."""
+"""Control HR650X chassis fans from BMC, NVIDIA GPU, and drive temperatures."""
 import argparse
 import logging
 import math
@@ -12,11 +12,31 @@ from dataclasses import dataclass
 
 import yaml
 
+from drive_temperatures import drive_temperatures, snapshot_temperatures, validate_drives
+
 LOG = logging.getLogger("hr650x")
 
 
 def number(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_curve(bands, name):
+    if not isinstance(bands, list) or not bands:
+        raise ValueError(f"{name} must be a nonempty list")
+    previous_end = None
+    previous_speed = 0
+    for band in bands:
+        bounds = band.get("temp_range") if isinstance(band, Mapping) else None
+        if not isinstance(bounds, list) or len(bounds) != 2 or not all(map(number, bounds)):
+            raise ValueError(f"{name}: each temp_range needs two finite numbers")
+        low, high = bounds
+        if low >= high or (previous_end is not None and previous_end != low):
+            raise ValueError(f"{name}: fan bands must be ordered, contiguous and nonempty")
+        speed = band.get("speed")
+        if type(speed) is not int or not previous_speed <= speed <= 100:
+            raise ValueError(f"{name}: fan speeds must increase or stay level within 0..100")
+        previous_end, previous_speed = high, speed
 
 
 def validate(config):
@@ -31,22 +51,12 @@ def validate(config):
     ):
         raise ValueError("set IPMI_PASSWORD or ipmi.password")
 
-    bands = config.get("fan_speeds")
-    if not isinstance(bands, list) or not bands:
-        raise ValueError("fan_speeds must be a nonempty list")
-    previous_end = None
-    previous_speed = 0
-    for band in bands:
-        bounds = band.get("temp_range") if isinstance(band, Mapping) else None
-        if not isinstance(bounds, list) or len(bounds) != 2 or not all(map(number, bounds)):
-            raise ValueError("each temp_range needs two finite numbers")
-        low, high = bounds
-        if low >= high or (previous_end is not None and previous_end != low):
-            raise ValueError("fan bands must be ordered, contiguous and nonempty")
-        speed = band.get("speed")
-        if type(speed) is not int or not previous_speed <= speed <= 100:
-            raise ValueError("fan speeds must increase or stay level within 0..100")
-        previous_end, previous_speed = high, speed
+    validate_curve(config.get("fan_speeds"), "fan_speeds")
+    curves = config.get("fan_curves", {})
+    if not isinstance(curves, Mapping) or not all(isinstance(name, str) and name.strip() for name in curves):
+        raise ValueError("fan_curves must map names to fan bands")
+    for name, bands in curves.items():
+        validate_curve(bands, f"fan_curves.{name}")
 
     gpus = config.get("gpus", "all")
     if gpus != "all" and not (isinstance(gpus, list) and
@@ -54,14 +64,45 @@ def validate(config):
                               len(set(gpus)) == len(gpus)):
         raise ValueError("gpus must be all or a list of distinct NVML indices")
     cpus = config.get("cpu_sensors")
-    if cpus is not None and not (isinstance(cpus, list) and cpus and
-                                 all(isinstance(s, str) and s.strip() for s in cpus)):
+    if cpus is not None and not (isinstance(cpus, list) and cpus and all(map(bmc_name, cpus))):
         raise ValueError("cpu_sensors must be a nonempty list of sensor names")
-    for key, default in (("poll_seconds", 10), ("timeout_seconds", 15), ("cooldown_seconds", 30)):
+
+    bmc = config.get("bmc_sensors", {})
+    if not isinstance(bmc, Mapping) or not all(map(bmc_name, bmc)):
+        raise ValueError("bmc_sensors must map exact sensor names to fan curve names")
+    for name, curve in bmc.items():
+        require_curve(curves, curve, f"bmc_sensors.{name}")
+    if "gpu_curve" in config:
+        require_curve(curves, config["gpu_curve"], "gpu_curve")
+    drives = config.get("drives", {})
+    validate_drives(drives, allow_remote=True)
+    for name, drive in drives.items():
+        require_curve(curves, drive.get("curve"), f"drives.{name}.curve")
+    if "drive_snapshot" in config or any(drive.get("remote") for drive in drives.values()):
+        snapshot = config.get("drive_snapshot")
+        if not isinstance(snapshot, Mapping):
+            raise ValueError("remote drives require drive_snapshot settings")
+        path = snapshot.get("path")
+        age = snapshot.get("max_age_seconds")
+        if (not isinstance(path, str) or not path.startswith("/") or "\0" in path
+                or not number(age) or age <= 0):
+            raise ValueError("drive_snapshot requires an absolute path and positive max_age_seconds")
+
+    for key, default in (("poll_seconds", 10), ("timeout_seconds", 15), ("cooldown_seconds", 30),
+                         ("drive_timeout_seconds", 5)):
         value = config.get(key, default)
         if not number(value) or value < 0 or (key != "cooldown_seconds" and value == 0):
             raise ValueError(f"invalid {key}")
     return config
+
+
+def bmc_name(name):
+    return isinstance(name, str) and bool(name.strip()) and not name.startswith(("GPU ", "Drive "))
+
+
+def require_curve(curves, curve, source):
+    if not isinstance(curve, str) or curve not in curves:
+        raise ValueError(f"{source} must reference a named fan curve")
 
 
 def run_ipmi(config, args):
@@ -87,7 +128,7 @@ def cpu_temperatures(output, expected=None):
         fields = [field.strip() for field in line.split("|")]
         name = fields[0]
         if expected is not None:
-            if name not in expected:
+            if name not in readings:
                 continue
         elif "cpu" not in name.lower() or "temp" not in name.lower():
             continue
@@ -147,31 +188,43 @@ class FanState:
 
 
 def poll(config, state, dry_run):
+    bmc = config.get("bmc_sensors", {})
     try:
-        readings = cpu_temperatures(run_ipmi(config, ["sensor"]), config.get("cpu_sensors"))
+        output = run_ipmi(config, ["sensor"])
+        readings = cpu_temperatures(output, config.get("cpu_sensors"))
+        if bmc:
+            readings.update(cpu_temperatures(output, bmc))
     except RuntimeError as error:
         LOG.error("%s", error)
-        readings = {"CPU telemetry": None}
+        readings = dict.fromkeys(["CPU telemetry", *bmc])
     try:
-        readings.update(gpu_temperatures(config.get("gpus", "all")))
+        gpu = gpu_temperatures(config.get("gpus", "all"))
     except RuntimeError as error:
         LOG.error("%s", error)
-        readings["GPU telemetry"] = None
+        gpu = {"GPU telemetry": None}
+    readings.update(gpu)
+    drives = config.get("drives", {})
+    local = {name: drive for name, drive in drives.items() if not drive.get("remote")}
+    remote = [name for name, drive in drives.items() if drive.get("remote")]
+    readings.update(drive_temperatures(local, config.get("drive_timeout_seconds", 5)))
+    readings.update(snapshot_temperatures(config.get("drive_snapshot"), remote))
 
     missing = [name for name, value in readings.items() if value is None]
     target = 100
     if missing:
         reason = "missing " + ", ".join(missing)
     else:
-        hottest = max(readings, key=readings.get)
-        temp = readings[hottest]
-        reason = f"{hottest} at {temp:g}°C outside configured curve"
-        for band in config["fan_speeds"]:
-            low, high = band["temp_range"]
-            if low <= temp < high:
-                target = band["speed"]
-                reason = f"{hottest} at {temp:g}°C in [{low:g}, {high:g})"
-                break
+        profiles = dict(bmc)
+        if "gpu_curve" in config:
+            profiles.update(dict.fromkeys(gpu, config["gpu_curve"]))
+        profiles.update((f"Drive {name}", drive["curve"]) for name, drive in drives.items())
+        curves = config.get("fan_curves", {})
+        demands = []
+        for name, temp in readings.items():
+            bands = curves[profiles[name]] if name in profiles else config["fan_speeds"]
+            demand, band_reason = fan_demand(temp, bands)
+            demands.append((demand, temp, f"{name} at {temp:g}°C {band_reason}"))
+        target, _, reason = max(demands, key=lambda demand: demand[:2])
     speed = state.stabilize(target, time.monotonic(), config.get("cooldown_seconds", 30))
     values = ", ".join(f"{k}={v:g}°C" if v is not None else f"{k}=unavailable"
                        for k, v in readings.items())
@@ -187,6 +240,14 @@ def poll(config, state, dry_run):
         LOG.info("BMC accepted %d%%", speed)
     state.speed = speed
     return not missing
+
+
+def fan_demand(temp, bands):
+    for band in bands:
+        low, high = band["temp_range"]
+        if low <= temp < high:
+            return band["speed"], f"in [{low:g}, {high:g})"
+    return 100, "outside configured curve"
 
 
 def main(argv=None, diagnostic=False):

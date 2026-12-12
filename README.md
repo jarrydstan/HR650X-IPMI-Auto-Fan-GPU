@@ -1,6 +1,6 @@
 # Lenovo HR650X fan controller
 
-Set chassis fan speed from the hottest installed CPU or NVIDIA GPU. CPU readings and fan writes go over IPMI LANplus to the physical server’s baseboard management controller (BMC). GPU readings come from the local NVIDIA driver through NVML.
+Set chassis fan speed from CPU, NVIDIA GPU, BMC component, and storage temperatures. BMC readings and fan writes use IPMI LANplus. GPU readings come from the local NVIDIA driver through NVML. Drive temperatures come from SMART, Linux hwmon, or a fresh snapshot from the machine that sees the drives.
 
 **For a VM with GPU passthrough, run the controller inside the guest.** Point `ipmi.host` at the management address of the physical chassis containing that GPU. The guest needs a working NVIDIA driver and a route to the BMC on UDP 623. Guest vCPU temperature sensors and a local IPMI device are unnecessary. Bare-metal Linux uses the same setup. For Docker, run the engine on the Linux machine or VM that sees the GPU.
 
@@ -20,6 +20,61 @@ Edit `config/HR650X.yaml` with the BMC host and username. The account needs sens
 - **GPU VM or bare metal** — Run `nvidia-smi -L` inside the guest or host. Set `gpus: [0]` for a single required GPU or list each required NVML index. The default `all` samples every currently visible GPU and requires at least one. Explicit indices also detect a drop below the expected device count.
 - **CPU-only deployment** — Set `gpus: []`. This runs without a GPU or NVIDIA driver.
 - **CPU inventory** — The default discovers BMC sensor names containing both “CPU” and “Temp”. Run the preview, then set `cpu_sensors` to the exact names for the installed CPUs. This detects a missing sensor row and lets you exclude an empty socket. A sensor listed as unavailable is never treated as zero.
+
+### Chassis and storage temperature curves
+
+`fan_speeds` is the default curve for CPU and GPU readings. To give the GPUs a separate curve, define one under `fan_curves` and reference its name with `gpu_curve`. Under `bmc_sensors`, map each additional IPMI sensor name to its curve. An explicit mapping can also override the default curve for a CPU sensor. Under `drives`, give each physical disk a stable label, one telemetry source, and a curve. The controller evaluates the readings against their respective curves and uses the highest requested fan speed.
+
+The sample `HR650X.yaml` contains example curves and mappings for inlet, outlet, chipset, memory, CPU voltage regulators, NIC, PSUs, SATA/SAS drives, and NVMe. Copy the `fan_curves` block into an existing config before enabling any mappings. To find exact names, list the BMC’s sensors with a password prompt:
+
+```bash
+ipmitool -I lanplus -H '<BMC-address>' -U '<username>' -a sensor
+```
+
+Add only installed sensors that report degrees Celsius. For example, a chassis with unavailable `NVME_Temp` and `RAID_Temp` can use per-drive temperatures from the operating system instead. Every enabled input is required. Validate the example bands against the hardware’s limits and check the fan RPM and temperatures under sustained CPU, GPU, and storage load before using the curve unattended.
+
+#### Drives visible to the controller
+
+For direct SMART, install `smartmontools` on the native host. Identify SATA, SAS, NVMe, or RAID pass-through devices with `sudo smartctl --scan-open`. Prefer `/dev/disk/by-id/` paths so changes in Linux device numbering don’t silently select another disk. Test each physical drive with `smartctl --json --attributes <device>` as the account that will run the controller. If `--scan-open` identifies a required `-d` argument, use the corresponding `smart_type` setting (for example `sat` or `megaraid,0`). The controller requests SMART attributes without starting tests or changing drive settings. Some disks may spin up during a poll.
+
+```yaml
+drives:
+  bay-1:
+    device: /dev/disk/by-id/ata-REPLACE_ME
+    curve: drive
+  boot-nvme:
+    device: /dev/disk/by-id/nvme-REPLACE_ME
+    curve: nvme
+```
+
+Alternatively, replace `device` with `hwmon` and an absolute `/sys/` path or glob for one physical device’s `temp*_input` files. An NVMe controller can publish a composite temperature and individual temperature sensors. Both readers use the hottest available temperature. Linux’s `drivetemp` driver provides `temp1_input` for supported SATA drives. Find the device-specific paths using `readlink -f /sys/class/hwmon/hwmon*`. Anchor each pattern to the device so it cannot select another drive after a reboot. For example, `/sys/devices/<device-path>/hwmon/hwmon*/temp*_input` allows the hwmon index to change.
+
+Use hwmon or the snapshot method below if the systemd service account or unprivileged container lacks direct SMART access. For a container, the selected sysfs files must be visible and readable inside it. The snapshot can be placed in the existing read-only configuration mount. A bind-mounted file replaced on the host can keep the old inode inside a container, so mount the directory containing the snapshot.
+
+#### Drives visible only to the storage host
+
+Run the collector on the host that has access to the physical drives. Create a separate YAML file containing just the `drives` mapping with local `device` or `hwmon` settings. The collector does not need BMC credentials or fan curves. It takes a snapshot immediately, then repeats every 10 seconds by default. Use `--once` for a single collection.
+
+```bash
+uv run --locked drive_temperatures.py --config storage.yaml --output /absolute/path/drive-temperatures.json
+```
+
+Deliver that file to a local path on the fan controller machine through your trusted file transfer, replacing the destination atomically. Keep the host and guest clocks in sync. Set the age limit above the expected polling and transfer delay. Use the same drive labels on both machines:
+
+```yaml
+drive_snapshot:
+  path: /config/drive-temperatures.json  # Use a local path accessible to the controller
+  max_age_seconds: 45
+drives:
+  bay-1:
+    remote: true
+    curve: drive
+  boot-nvme:
+    remote: true
+    curve: nvme
+```
+
+A missing snapshot, stale timestamp, or missing drive reading triggers the same 100% fallback as an unavailable local sensor. The collector writes its output owner-readable. Set destination permissions so the controller account can read it and only the collector or transfer account can replace it.
 
 ### Native Linux
 
@@ -87,7 +142,7 @@ The supplied systemd service runs as `hr650x-fan`. The install step uses your di
 sudo useradd --system --no-create-home --user-group hr650x-fan
 sudo install -d /opt/hr650x-fan /etc/hr650x-fan
 sudo install -m 0755 "$(command -v uv)" /opt/hr650x-fan/uv
-sudo install -m 0644 ipmi_manager.py ipmi_temps.py pyproject.toml uv.lock /opt/hr650x-fan/
+sudo install -m 0644 ipmi_manager.py ipmi_temps.py drive_temperatures.py pyproject.toml uv.lock /opt/hr650x-fan/
 sudo /opt/hr650x-fan/uv sync --directory /opt/hr650x-fan --locked --python /usr/bin/python3
 sudo install -m 0640 -g hr650x-fan config/HR650X.yaml /etc/hr650x-fan/
 sudo install -m 0600 /dev/null /etc/hr650x-fan/environment
@@ -107,12 +162,12 @@ To upgrade an existing service, stop it during a maintenance window, repeat the 
 
 ## Control and failure behavior
 
-- Lower band edges are inclusive and upper edges exclusive. Outside the configured curve, the target is 100%. Bands must be contiguous with nondecreasing speeds. Review the example speeds for your chassis and workload.
+- Lower band edges are inclusive and upper edges exclusive. A reading outside its curve requests 100%. Bands must be contiguous with nondecreasing speeds. Review the example speeds for your chassis and workload.
 - A hotter target applies on the next poll. Lowering the last accepted speed requires a continuously lower target for `cooldown_seconds` (default 30). The first healthy poll after startup applies its target immediately. Preview simulates the same decisions.
-- An unavailable required sensor targets 100% immediately. Each IPMI operation has its own timeout. Live mode logs whether the BMC accepted the write and retries on subsequent polls. Acknowledgment confirms the command, not measured RPM. Check chassis fan RPM when commissioning live control.
+- An unavailable required sensor targets 100% on that poll. IPMI and SMART calls have separate timeouts. Live mode logs whether the BMC accepted the write and retries on subsequent polls. Acknowledgment confirms the command, not measured RPM. Check chassis fan RPM when commissioning live control.
 - The loop reloads edits to the config and retains the last valid configuration if an edit fails validation. Logs go to stderr, the journal, or Docker logs. Single-poll exit codes are 0 for healthy telemetry and a successful action, 1 for degraded telemetry or a failed write, and 2 for invalid startup configuration.
 - Run one live controller per chassis. VM shutdown, pause, loss of BMC connectivity, or process termination can leave the last manual fan setting active. Verify the BMC’s independent thermal protection and the vendor recovery procedure before relying on a guest for unattended control. The OEM command is specific to the HR650X; verify compatibility separately for other chassis.
 
 ## Tests
 
-Run `uv run --locked -m unittest -v` from the checkout. The suite uses simulated IPMI and NVML readings and sends no hardware commands.
+Run `uv run --locked -m unittest -v` from the checkout. The suite uses simulated IPMI, NVML, and drive readings and sends no hardware commands.

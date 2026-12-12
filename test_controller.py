@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import pynvml
 import yaml
 
+import drive_temperatures as storage
 import ipmi_manager as fan
 
 
@@ -104,6 +106,99 @@ class ControllerTest(unittest.TestCase):
             self.assertIn("-E", cmd)
             self.assertNotIn("test-only", cmd)
             self.assertEqual(run.call_args.kwargs["env"]["IPMI_PASSWORD"], "test-only")
+
+    def test_component_and_drive_curves_choose_highest_demand(self):
+        self.config.update({
+            "cpu_sensors": ["CPU1 Temp"],
+            "bmc_sensors": {"Inlet_Temp": "inlet", "PCH_Temp": "board"},
+            "gpu_curve": "nvme",
+            "drives": {"bay-1": {"device": "/dev/disk/by-id/ata-example", "curve": "drive"}},
+        })
+        config = fan.validate(self.config)
+        output = "\n".join((ROW.replace("81", "52"), "Inlet_Temp | 33 | degrees C", "PCH_Temp | 70 | degrees C"))
+        with patch.object(fan, "run_ipmi", return_value=output) as ipmi, \
+             patch.object(fan, "gpu_temperatures", return_value={"GPU 0": 53}), \
+             patch.object(storage, "smart_temperature", return_value=45) as smart:
+            state = fan.FanState()
+            with self.assertLogs("hr650x") as logs:
+                self.assertTrue(fan.poll(config, state, True))
+            self.assertIn("Drive bay-1 at 45°C", logs.output[-1])
+            self.assertEqual(state.speed, 80)
+            ipmi.assert_called_once_with(config, ["sensor"])
+            smart.assert_called_once_with(config["drives"]["bay-1"], 5)
+
+            smart.return_value = None
+            with self.assertLogs("hr650x") as logs:
+                self.assertFalse(fan.poll(config, state, True))
+            self.assertIn("missing Drive bay-1", logs.output[-1])
+            self.assertEqual(state.speed, 100)
+
+    def test_missing_bmc_component_and_unknown_curve(self):
+        self.config.update({"bmc_sensors": {"PCH_Temp": "unknown"}, "gpus": []})
+        with self.assertRaisesRegex(ValueError, "bmc_sensors.PCH_Temp"):
+            fan.validate(self.config)
+        self.config["bmc_sensors"]["PCH_Temp"] = "board"
+        fan.validate(self.config)
+        with patch.object(fan, "run_ipmi", return_value=ROW), self.assertLogs("hr650x") as logs:
+            state = fan.FanState(20)
+            self.assertFalse(fan.poll(self.config, state, True))
+            self.assertEqual(state.speed, 100)
+            self.assertIn("missing PCH_Temp", logs.output[-1])
+
+    def test_smart_json_formats_and_access_failure(self):
+        device = {"device": "/dev/sda", "smart_type": "sat"}
+        cases = [
+            ({"temperature": {"current": 37}}, 0, 37),
+            ({"scsi_temperature": {"current": 40}}, 8, 40),
+            ({"temperature": {"current": 44}, "nvme_smart_health_information_log": {
+                "temperature": 44, "temperature_sensors": [None, 57, 255]}}, 0, 57),
+            ({"temperature": {"current": True}}, 0, None),
+        ]
+        for payload, status, expected in cases:
+            with self.subTest(payload=payload), patch.object(subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], status, json.dumps(payload))
+                self.assertEqual(storage.smart_temperature(device, 5), expected)
+                self.assertEqual(run.call_args.args[0], ["smartctl", "--json", "--attributes", "--device", "sat", "/dev/sda"])
+                self.assertNotIn("IPMI_PASSWORD", run.call_args.kwargs["env"])
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, "")), \
+             self.assertLogs("hr650x"):
+            self.assertIsNone(storage.read_drive_temperature("test", device, 5))
+
+    def test_hwmon_uses_millidegrees_and_rejects_ambiguous_pattern(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            sensor = path / "hwmon3"
+            sensor.mkdir()
+            (sensor / "temp1_input").write_text("38500\n")
+            (sensor / "temp2_input").write_text("48000\n")
+            pattern = str(path / "hwmon*" / "temp*_input")
+            self.assertEqual(storage.hwmon_temperature(pattern), 48)
+            other = path / "hwmon7"
+            other.mkdir()
+            (other / "temp1_input").write_text("33000\n")
+            with self.assertRaisesRegex(ValueError, "more than one device"):
+                storage.hwmon_temperature(pattern)
+
+    def test_remote_drive_snapshot_fresh_missing_and_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "drive-temperatures.json"
+            self.config.update({
+                "gpus": [],
+                "drives": {"host-nvme": {"remote": True, "curve": "nvme"}},
+                "drive_snapshot": {"path": str(path), "max_age_seconds": 30},
+            })
+            fan.validate(self.config)
+            storage.write_snapshot(path, {"Drive host-nvme": 58}, 1000)
+            with patch.object(fan, "run_ipmi", return_value=ROW.replace("81", "33")), \
+                 patch.object(storage, "time") as clock:
+                clock.time.side_effect = [1010, 1031, 1010]
+                state = fan.FanState()
+                self.assertTrue(fan.poll(self.config, state, True))
+                self.assertEqual(state.speed, 80)
+                stale = storage.snapshot_temperatures(self.config["drive_snapshot"], ["host-nvme"])
+                self.assertEqual(stale, {"Drive host-nvme": None})
+                missing = storage.snapshot_temperatures(self.config["drive_snapshot"], ["another-nvme"])
+                self.assertEqual(missing, {"Drive another-nvme": None})
 
 
 if __name__ == "__main__":

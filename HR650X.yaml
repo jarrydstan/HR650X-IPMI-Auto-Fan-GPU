@@ -4,10 +4,11 @@ ipmi:
   # Set IPMI_PASSWORD in the process environment.
 
 gpus: all  # All visible NVIDIA GPUs, [0, 1] for required indices, or [] for CPU-only
-# cpu_sensors: ["CPU1 Temp", "CPU2 Temp"]  # Exact installed BMC sensors
+# cpu_sensors: ["CPU1_Temp", "CPU2_Temp"]  # Verify exact installed BMC sensors
 poll_seconds: 10
 timeout_seconds: 15
 cooldown_seconds: 30
+# drive_timeout_seconds: 5  # Per smartctl command
 
 fan_speeds:
   - temp_range: [0, 40]
@@ -22,3 +23,58 @@ fan_speeds:
     speed: 80
   - temp_range: [80, 100]
     speed: 100
+
+# Optional curves. Select a curve with gpu_curve, bmc_sensors, or drives.
+# These are example bands. Review them against your hardware and measured fan RPM.
+fan_curves:
+  inlet:
+    - {temp_range: [-40, 33], speed: 20}
+    - {temp_range: [33, 38], speed: 50}
+    - {temp_range: [38, 42], speed: 80}
+    - {temp_range: [42, 150], speed: 100}
+  outlet:
+    - {temp_range: [-40, 48], speed: 20}
+    - {temp_range: [48, 58], speed: 50}
+    - {temp_range: [58, 68], speed: 80}
+    - {temp_range: [68, 150], speed: 100}
+  board:
+    - {temp_range: [-40, 65], speed: 20}
+    - {temp_range: [65, 72], speed: 50}
+    - {temp_range: [72, 78], speed: 80}
+    - {temp_range: [78, 150], speed: 100}
+  psu:
+    - {temp_range: [-40, 45], speed: 20}
+    - {temp_range: [45, 53], speed: 50}
+    - {temp_range: [53, 59], speed: 80}
+    - {temp_range: [59, 150], speed: 100}
+  drive:
+    - {temp_range: [-40, 35], speed: 20}
+    - {temp_range: [35, 42], speed: 50}
+    - {temp_range: [42, 48], speed: 80}
+    - {temp_range: [48, 150], speed: 100}
+  nvme:
+    - {temp_range: [-40, 45], speed: 20}
+    - {temp_range: [45, 55], speed: 50}
+    - {temp_range: [55, 65], speed: 80}
+    - {temp_range: [65, 150], speed: 100}
+
+# Add exact names for sensors that reliably report a temperature on your chassis.
+# bmc_sensors:
+#   Inlet_Temp: inlet
+#   Outlet_Temp: outlet
+#   PCH_Temp: board
+#   DIMMG1_Temp: board
+#   DIMMG2_Temp: board
+#   CPU1_VR_Temp: board
+#   CPU2_VR_Temp: board
+#   NIC_Temp: board
+#   PSU1_Temp: psu
+#   PSU2_Temp: psu
+
+# drives:
+#   data-disk:
+#     device: /dev/disk/by-id/ata-REPLACE_ME
+#     curve: drive
+#   nvme-ssd:
+#     device: /dev/disk/by-id/nvme-REPLACE_ME
+#     curve: nvme
