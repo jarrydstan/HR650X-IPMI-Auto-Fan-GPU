@@ -4,13 +4,15 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from glob import glob
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 import yaml
 
@@ -149,11 +151,76 @@ def write_snapshot(path, readings, sampled_at):
         temporary.unlink(missing_ok=True)
 
 
+def sftp_path(path):
+    path = str(path)
+    if any(character in path for character in "\0\r\n"):
+        raise ValueError("SFTP paths must fit on one line and cannot contain NUL")
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def validate_transfer(settings):
+    if not isinstance(settings, Mapping):
+        raise ValueError("transfer must contain SFTP settings")
+    unknown = settings.keys() - {"destination", "remote_path", "ssh_config", "timeout_seconds", "file_mode"}
+    if unknown:
+        raise ValueError("unknown transfer setting; use an SSH config for connection and key settings")
+    destination = settings.get("destination")
+    if not isinstance(destination, str) or not re.fullmatch(r"(?:[\w.-]+@)?[A-Za-z0-9_][A-Za-z0-9_.-]*", destination):
+        raise ValueError("transfer.destination must be an SSH alias or user@hostname")
+    remote_path = settings.get("remote_path")
+    if (not isinstance(remote_path, str) or not remote_path.startswith("/")
+            or remote_path.rsplit("/", 1)[-1] in ("", ".", "..")):
+        raise ValueError("transfer.remote_path must be an absolute file path in the guest")
+    sftp_path(remote_path)
+    if "ssh_config" in settings:
+        ssh_config = settings["ssh_config"]
+        if not isinstance(ssh_config, str) or not ssh_config.startswith("/") or "\0" in ssh_config:
+            raise ValueError("transfer.ssh_config must be an absolute local file path")
+    timeout = settings.get("timeout_seconds", 8)
+    if type(timeout) not in (int, float) or timeout <= 0 or not math.isfinite(timeout):
+        raise ValueError("transfer.timeout_seconds must be positive and finite")
+    if settings.get("file_mode", "0600") not in ("0600", "0640"):
+        raise ValueError('transfer.file_mode must be "0600" or "0640"')
+
+
+def upload_snapshot(path, settings, staging_path):
+    timeout = settings.get("timeout_seconds", 8)
+    mode = settings.get("file_mode", "0600")
+    destination = settings["destination"]
+    local = sftp_path(path.absolute())
+    staging = sftp_path(staging_path)
+    remote = sftp_path(settings["remote_path"])
+    batch = f"put {local} {staging}\nchmod {mode} {staging}\nrename {staging} {remote}\n"
+    cmd = ["sftp", "-b", "-", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+           "-o", "PreferredAuthentications=publickey", "-o", "ForwardAgent=no",
+           "-o", f"ConnectTimeout={math.ceil(timeout)}"]
+    if "ssh_config" in settings:
+        cmd.extend(["-F", settings["ssh_config"]])
+    cmd.extend(["--", destination])
+    env = os.environ.copy()
+    env.pop("IPMI_PASSWORD", None)
+    try:
+        result = subprocess.run(cmd, input=batch, env=env, capture_output=True, text=True,
+                                errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        LOG.error("Drive snapshot upload to %s timed out", destination)
+        return False
+    except OSError as error:
+        LOG.error("Could not start SFTP: %s", error)
+        return False
+    if result.returncode:
+        LOG.error("Drive snapshot upload to %s failed: %s", destination,
+                  result.stderr.strip() or f"SFTP exited with status {result.returncode}")
+        return False
+    LOG.info("Uploaded drive snapshot to %s:%s", destination, settings["remote_path"])
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="storage host YAML with a drives mapping")
     parser.add_argument("--output", type=Path, required=True, help="destination for the drive snapshot")
-    parser.add_argument("--once", action="store_true", help="write one snapshot and exit")
+    parser.add_argument("--once", action="store_true", help="write one snapshot, upload if configured, and exit")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
@@ -162,6 +229,13 @@ def main(argv=None):
             raise ValueError("config must contain a nonempty drives mapping")
         drives = config["drives"]
         validate_drives(drives)
+        transfer = config.get("transfer")
+        staging_path = None
+        if "transfer" in config:
+            validate_transfer(transfer)
+            sftp_path(args.output.absolute())
+            remote = PurePosixPath(transfer["remote_path"])
+            staging_path = remote.with_name(f".{remote.name}.{uuid4().hex}.tmp")
         interval = config.get("poll_seconds", 10)
         timeout = config.get("drive_timeout_seconds", 5)
         for name, value in (("poll_seconds", interval), ("drive_timeout_seconds", timeout)):
@@ -179,8 +253,9 @@ def main(argv=None):
         except OSError as error:
             LOG.error("Could not publish drive snapshot: %s", error)
             return 1
+        uploaded = staging_path is None or upload_snapshot(args.output, transfer, staging_path)
         if args.once:
-            return int(any(value is None for value in readings.values()))
+            return int(not uploaded or any(value is None for value in readings.values()))
         time.sleep(interval)
 
 

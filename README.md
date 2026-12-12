@@ -53,17 +53,41 @@ Use hwmon or the snapshot method below if the systemd service account or unprivi
 
 #### Drives visible only to the storage host
 
-Run the collector on the host that has access to the physical drives. Create a separate YAML file containing just the `drives` mapping with local `device` or `hwmon` settings. The collector does not need BMC credentials or fan curves. It takes a snapshot immediately, then repeats every 10 seconds by default. Use `--once` for a single collection.
+Run the collector on the host that has access to the physical drives. Create a separate YAML file with your `drives` mapping and local `device` or `hwmon` settings. The collector needs no BMC credentials or fan curves. It takes a snapshot immediately, then repeats every 10 seconds by default. Use `--once` to collect and, when configured, upload one snapshot.
 
 ```bash
 uv run --locked drive_temperatures.py --config storage.yaml --output /absolute/path/drive-temperatures.json
 ```
 
-Deliver that file to a local path on the fan controller machine through your trusted file transfer, replacing the destination atomically. Keep the host and guest clocks in sync. Set the age limit above the expected polling and transfer delay. Use the same drive labels on both machines:
+To have the collector upload each snapshot automatically, install the OpenSSH client on the storage host and use a guest account with SFTP access and write permission in the snapshot directory. Set up SSH key authentication for the account that runs the collector. Put the guest address and the private key's path in an SSH config file kept on the storage host. The collector uses that file or the current user's default SSH config. For example:
+
+```sshconfig
+Host fan-guest
+    HostName 192.0.2.10
+    User jarryd
+    IdentityFile /home/storage-user/.ssh/hr650x-telemetry
+    IdentitiesOnly yes
+```
+
+Install the matching public key for the guest account. As the collector user, verify the guest's SSH host key fingerprint and test the connection with `sftp -F /absolute/path/collector-ssh.conf fan-guest`. The collector requires an already trusted host key and uses noninteractive public-key authentication. You can also use an SSH agent available to the collector user. Keep the private key on the storage host and use an SSH `IdentityFile` reference in place of a password in YAML.
+
+Add this optional top-level section to `storage.yaml`:
+
+```yaml
+transfer:
+  destination: fan-guest
+  ssh_config: /absolute/path/collector-ssh.conf  # Omit for the default SSH config
+  remote_path: /home/jarryd/HR650X-IPMI-Auto-Fan-GPU/config/drive-temperatures.json
+  timeout_seconds: 8
+```
+
+The upload stages the file beside the destination and uses the OpenSSH SFTP server's atomic replace support. Run one collector per destination. An upload failure is logged and retried with fresh readings on the next poll. A one-shot run reports an error if the upload fails. The local snapshot remains available. The guest file is owner-readable by default. If the fan controller reads through a shared group, set `file_mode: "0640"` and give the guest directory the appropriate group and setgid bit so uploaded files inherit that group.
+
+The guest config below uses the same drive labels and reads the upload destination. For a Docker controller, use the corresponding path inside the mounted directory, such as `/config/drive-temperatures.json`. For the supplied systemd unit, use an upload directory outside `/home` that is readable by the service account. Keep the host and guest clocks in sync, and set the age limit above the expected polling and transfer delay.
 
 ```yaml
 drive_snapshot:
-  path: /config/drive-temperatures.json  # Use a local path accessible to the controller
+  path: /home/jarryd/HR650X-IPMI-Auto-Fan-GPU/config/drive-temperatures.json
   max_age_seconds: 45
 drives:
   bay-1:
@@ -74,7 +98,7 @@ drives:
     curve: nvme
 ```
 
-A missing snapshot, stale timestamp, or missing drive reading triggers the same 100% fallback as an unavailable local sensor. The collector writes its output owner-readable. Set destination permissions so the controller account can read it and only the collector or transfer account can replace it.
+A missing snapshot, stale timestamp, or missing drive reading triggers the same 100% fallback as an unavailable local sensor. Without the `transfer` section the collector writes only the local file, which you can deliver through a separate transfer process.
 
 ### Native Linux
 

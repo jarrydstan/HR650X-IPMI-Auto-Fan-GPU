@@ -200,6 +200,63 @@ class ControllerTest(unittest.TestCase):
                 missing = storage.snapshot_temperatures(self.config["drive_snapshot"], ["another-nvme"])
                 self.assertEqual(missing, {"Drive another-nvme": None})
 
+    def test_sftp_uses_batch_mode_and_renames_after_upload(self):
+        settings = {
+            "destination": "fan-guest", "remote_path": "/guest config/drives.json",
+            "ssh_config": "/host/collector-ssh.conf", "timeout_seconds": 4, "file_mode": "0640",
+        }
+        storage.validate_transfer(settings)
+        staging = "/guest config/.drives.json.temporary"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertTrue(storage.upload_snapshot(Path("/host data/drives.json"), settings, staging))
+        args, = run.call_args.args
+        self.assertIn("BatchMode=yes", args)
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertIn("PreferredAuthentications=publickey", args)
+        self.assertEqual(args[-4:], ["-F", "/host/collector-ssh.conf", "--", "fan-guest"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 4)
+        self.assertNotIn("IPMI_PASSWORD", run.call_args.kwargs["env"])
+        self.assertEqual(run.call_args.kwargs["input"].splitlines(), [
+            'put "/host data/drives.json" "/guest config/.drives.json.temporary"',
+            'chmod 0640 "/guest config/.drives.json.temporary"',
+            'rename "/guest config/.drives.json.temporary" "/guest config/drives.json"',
+        ])
+
+    def test_invalid_transfer_settings(self):
+        valid = {"destination": "fan-guest", "remote_path": "/snapshots/drive.json"}
+        for override in ({"remote_path": "/snapshots/drive.json\nquit"}, {"remote_path": "/snapshots/"},
+                         {"destination": "-F"}, {"timeout_seconds": float("inf")},
+                         {"password": "example"}, {"file_mode": "0644"}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "transfer|SFTP"):
+                storage.validate_transfer({**valid, **override})
+
+    def test_collector_keeps_local_snapshot_and_retries_failed_upload(self):
+        config = {
+            "drives": {"drive": {"device": "/dev/sda"}},
+            "transfer": {"destination": "fan-guest", "remote_path": "/snapshots/drive.json"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config_path = path / "storage.yaml"
+            config_path.write_text(yaml.safe_dump(config))
+            output = path / "drive-temperatures.json"
+            args = ["--config", str(config_path), "--output", str(output)]
+            with patch.object(storage, "drive_temperatures", return_value={"Drive drive": 42}), \
+                 patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("sftp", 8)), \
+                 self.assertLogs("hr650x"):
+                self.assertEqual(storage.main([*args, "--once"]), 1)
+            self.assertEqual(json.loads(output.read_text())["temperatures"], {"Drive drive": 42})
+
+            with patch.object(storage, "drive_temperatures", side_effect=[{"Drive drive": 42}, {"Drive drive": 43}]), \
+                 patch.object(storage, "upload_snapshot", side_effect=[False, True]) as upload, \
+                 patch.object(storage, "time") as clock, self.assertRaises(KeyboardInterrupt):
+                clock.time.side_effect = [1000, 1010]
+                clock.sleep.side_effect = [None, KeyboardInterrupt]
+                storage.main(args)
+            self.assertEqual(upload.call_count, 2)
+            self.assertEqual(upload.call_args_list[0].args[2], upload.call_args_list[1].args[2])
+            self.assertEqual(json.loads(output.read_text()), {"sampled_at": 1010, "temperatures": {"Drive drive": 43}})
+
 
 if __name__ == "__main__":
     unittest.main()
