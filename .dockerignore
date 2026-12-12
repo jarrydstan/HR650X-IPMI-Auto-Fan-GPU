@@ -1,4 +1,5 @@
 *
 !ipmi_manager.py
 !ipmi_temps.py
-!requirements.txt
+!pyproject.toml
+!uv.lock

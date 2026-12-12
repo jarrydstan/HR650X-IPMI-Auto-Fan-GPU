@@ -1,0 +1,9 @@
+[project]
+name = "hr650x-fan"
+version = "0.1.0"
+description = "Control HR650X chassis fans from BMC and NVIDIA GPU temperatures"
+requires-python = ">=3.8"
+dependencies = [
+    "nvidia-ml-py==12.570.86",
+    "PyYAML==6.0.2",
+]

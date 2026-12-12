@@ -1,10 +1,11 @@
 FROM python:3.12-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends ipmitool && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
 WORKDIR /app
-COPY requirements.txt .
-RUN --mount=type=secret,id=build_ca,target=/etc/ssl/certs/ca-certificates.crt pip install --no-cache-dir -r requirements.txt
+COPY --chmod=0444 pyproject.toml uv.lock ./
+RUN --mount=type=secret,id=build_ca,target=/etc/ssl/certs/ca-certificates.crt UV_SYSTEM_CERTS=true uv sync --locked --no-cache --no-managed-python
 COPY --chmod=0444 ipmi_manager.py ipmi_temps.py ./
 ENV FAN_CONFIG=/config/HR650X.yaml PYTHONDONTWRITEBYTECODE=1 NVIDIA_DRIVER_CAPABILITIES=utility
 USER 65534:65534
-ENTRYPOINT ["python", "/app/ipmi_manager.py"]
+ENTRYPOINT ["uv", "run", "--offline", "--no-cache", "--no-sync", "ipmi_manager.py"]
 CMD ["--dry-run", "--once"]

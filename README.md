@@ -23,19 +23,18 @@ Edit `config/HR650X.yaml` with the BMC host and username. The account needs sens
 
 ### Native Linux
 
-On Debian or Ubuntu, install the prerequisites and create a virtual environment. On other Linux distributions, use their equivalent Python 3, venv and ipmitool packages.
+Install uv and your distribution’s ipmitool package. On Debian or Ubuntu, run the following from the checkout. uv creates the project environment and installs the versions recorded in `uv.lock`. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```bash
-sudo apt-get install ipmitool python3-venv
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python ipmi_manager.py --config config/HR650X.yaml --dry-run --once
+sudo apt-get install ipmitool
+uv sync --locked
+uv run --locked ipmi_manager.py --config config/HR650X.yaml --dry-run --once
 ```
 
-Check every expected CPU and GPU, the hottest sensor, its fan band, and the proposed speed. Exercise the GPU under a familiar workload with `--dry-run` for a continuous preview. The diagnostic script `ipmi_temps.py --config config/HR650X.yaml` always performs a single read-only poll. To start live control in the foreground:
+Check every expected CPU and GPU, the hottest sensor, its fan band, and the proposed speed. Exercise the GPU under a familiar workload with `--dry-run` for a continuous preview. The diagnostic command `uv run --locked ipmi_temps.py --config config/HR650X.yaml` always performs a single read-only poll. To start live control in the foreground:
 
 ```bash
-.venv/bin/python ipmi_manager.py --config config/HR650X.yaml
+uv run --locked ipmi_manager.py --config config/HR650X.yaml
 ```
 
 ### Docker and Compose
@@ -63,14 +62,14 @@ Append `--config /config/HR650X.yaml` for continuous live control. Omit `--gpus 
 
 ### Native service at boot
 
-The supplied systemd service runs as `hr650x-fan`. After validating the native preview, install it from the checkout:
+The supplied systemd service runs as `hr650x-fan`. The install step uses your distribution’s Python 3.8+ at `/usr/bin/python3`, so the service can use its environment with home directories protected. After validating the native preview, run these commands from the checkout:
 
 ```bash
 sudo useradd --system --no-create-home --user-group hr650x-fan
 sudo install -d /opt/hr650x-fan /etc/hr650x-fan
-sudo install -m 0644 ipmi_manager.py requirements.txt /opt/hr650x-fan/
-sudo python3 -m venv /opt/hr650x-fan/.venv
-sudo /opt/hr650x-fan/.venv/bin/pip install -r /opt/hr650x-fan/requirements.txt
+sudo install -m 0755 "$(command -v uv)" /opt/hr650x-fan/uv
+sudo install -m 0644 ipmi_manager.py ipmi_temps.py pyproject.toml uv.lock /opt/hr650x-fan/
+sudo /opt/hr650x-fan/uv sync --directory /opt/hr650x-fan --locked --python /usr/bin/python3
 sudo install -m 0640 -g hr650x-fan config/HR650X.yaml /etc/hr650x-fan/
 sudo install -m 0600 /dev/null /etc/hr650x-fan/environment
 sudoedit /etc/hr650x-fan/environment
@@ -85,6 +84,8 @@ sudo systemctl enable --now hr650x-fan
 journalctl -fu hr650x-fan
 ```
 
+To upgrade an existing service, stop it during a maintenance window, repeat the commands that install uv and the project files and run `uv sync --locked` in `/opt/hr650x-fan`. Keep your existing service account, YAML, and environment file. Install the updated unit, run `sudo systemctl daemon-reload`, and start the service again.
+
 ## Control and failure behavior
 
 - Lower band edges are inclusive and upper edges exclusive. Outside the configured curve, the target is 100%. Bands must be contiguous with nondecreasing speeds. Review the example speeds for your chassis and workload.
@@ -95,4 +96,4 @@ journalctl -fu hr650x-fan
 
 ## Tests
 
-Run `.venv/bin/python -m unittest -v` from the checkout. The suite uses simulated IPMI and NVML readings and sends no hardware commands.
+Run `uv run --locked -m unittest -v` from the checkout. The suite uses simulated IPMI and NVML readings and sends no hardware commands.
